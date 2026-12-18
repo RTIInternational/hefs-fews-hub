@@ -219,7 +219,7 @@ RUN mkdir -p /home/${NB_USER}/.config/autostart \
 # FEWS
 # ===========================================================
 # Copy in FEWS binaries from local directory and unzip
-ARG FEWS_VERSION=fews-NA-202202-127109-bin.zip
+ARG FEWS_VERSION=fews-NA-202402-611181350-bin.zip
 COPY --chown=${NB_USER}:${NB_GID} libs/fews/${FEWS_VERSION} /opt/fews/${FEWS_VERSION}
 
 RUN mkdir -p /opt/fews \

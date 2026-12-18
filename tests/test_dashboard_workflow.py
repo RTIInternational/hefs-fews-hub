@@ -49,7 +49,7 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
             self.assertTrue(dashboard.launch.disabled)
             self.assertEqual(dashboard.detail.value, "")
             await dashboard.provision()
-            self.assert_summary(dashboard, rfc, len(paths))
+            self.assert_summary(dashboard, rfc, len(paths) + 2)
             for name in paths:
                 self.assertEqual(
                     (self.base / rfc / name).read_bytes(), self.s3.data[f"HEFS_FEWS/{rfc}/{name}"]
@@ -69,8 +69,14 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
                 f"-XX:ErrorFile={local}/jvm-error.txt", "-XX:-UsePerfData", "-cp",
                 f"{self.runtime}/*", "Delft.FEWS",
             ])
-        self.assertEqual(self.s3.prefixes, ["HEFS_FEWS/ABRFC/", "HEFS_FEWS/MARFC/"])
-        self.assertEqual(self.s3.requests, list(self.s3.data))
+        self.assertEqual(self.s3.prefixes, [
+            "HEFS_FEWS/ABRFC/", core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+            "HEFS_FEWS/MARFC/", core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        ])
+        self.assertEqual(set(self.s3.requests), {
+              self.key, self.region_properties_key, "HEFS_FEWS/MARFC/Config/other.xml",
+            core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        })
         self.assertEqual(sorted(p.name for p in self.base.iterdir()), ["ABRFC", "MARFC"])
         self.assertEqual(sorted(p.name for p in self.desktop.iterdir()), ["ABRFC.desktop", "MARFC.desktop"])
 
@@ -81,12 +87,12 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
         seen = asyncio.Event()
 
         def wait_at_first_file(key, target):
-            if not release.wait(5):
+            if key == self.key and not release.wait(5):
                 raise TimeoutError
             original(key, target)
 
         def mark_progress(event):
-            if "Downloading file 1 of 2." in event.new:
+            if event.new.startswith("Downloading file "):
                 seen.set()
 
         dashboard.detail.param.watch(mark_progress, "value")
@@ -94,7 +100,7 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
             operation = asyncio.create_task(dashboard.provision())
             try:
                 await asyncio.wait_for(seen.wait(), timeout=5)
-                self.assertIn("Config/region.xml", dashboard.detail.value)
+                self.assertRegex(dashboard.detail.value, r"Downloading file \d of 4\.")
                 self.assertIn("Step 5/8", dashboard.status.object)
                 self.assertIn("Downloading configuration files - **In progress**", dashboard.stages.object)
                 self.assertLess(dashboard.bar.value, 100)
@@ -104,11 +110,13 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
                 with patch.object(core, "launch_fews") as launch:
                     await dashboard.launch_ready()
                     launch.assert_not_called()
-                self.assertEqual(self.s3.prefixes, ["HEFS_FEWS/ABRFC/"])
+                self.assertEqual(self.s3.prefixes, [
+                    "HEFS_FEWS/ABRFC/", core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+                ])
             finally:
                 release.set()
                 await operation
-        self.assert_summary(dashboard, "ABRFC", 2)
+        self.assert_summary(dashboard, "ABRFC", 4)
 
     async def test_failed_download_then_second_config_works_and_clears_status(self):
         dashboard = self.dashboard()
@@ -129,8 +137,11 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
         self.assertEqual(dashboard.detail.value, "")
         self.assertEqual(dashboard.destination.value, str(self.base))
         await dashboard.provision()
-        self.assert_summary(dashboard, "MARFC", 1)
-        self.assertEqual(self.s3.requests, [self.key, "HEFS_FEWS/MARFC/Config/other.xml"])
+        self.assert_summary(dashboard, "MARFC", 3)
+        self.assertEqual(set(self.s3.requests), {
+            self.key, "HEFS_FEWS/MARFC/Config/other.xml",
+            core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        })
 
     async def test_metadata_warning_is_not_unconditional_success(self):
         dashboard = self.dashboard()
@@ -151,7 +162,7 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
             self.assertLogs(core.logger, "ERROR"),
         ):
             await dashboard.launch_ready()
-        self.assert_summary(dashboard, "ABRFC", 2)
+        self.assert_summary(dashboard, "ABRFC", 4)
         self.assertEqual(dashboard.launch_status.alert_type, "danger")
         self.assertIn("Could not start FEWS", dashboard.launch_status.object)
         self.assertNotIn("not for UI", dashboard.launch_status.object)
@@ -168,13 +179,15 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
     async def test_selecting_same_local_configuration_twice_reports_collision(self):
         dashboard = self.dashboard()
         await dashboard.provision()
-        self.assert_summary(dashboard, "ABRFC", 2)
+        self.assert_summary(dashboard, "ABRFC", 4)
         with self.assertLogs(core.logger, "ERROR"):
             await dashboard.provision()
         self.assertIn("already exists", dashboard.detail.value)
         self.assertTrue(dashboard.launch.disabled)
         self.assertFalse(dashboard.download.disabled)
-        self.assertEqual(self.s3.prefixes, ["HEFS_FEWS/ABRFC/"])
+        self.assertEqual(self.s3.prefixes, [
+            "HEFS_FEWS/ABRFC/", core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        ])
 
 
 class WorkflowFailureTests(ProvisioningFixture):
@@ -192,9 +205,8 @@ class WorkflowFailureTests(ProvisioningFixture):
         self.assertEqual(self.s3.requests, [])
 
     def test_listed_object_disappears_before_download(self):
-        self.s3.download_error = FileNotFoundError
-        self.assert_failed(core.Phase.DOWNLOAD, r"file 1 of 2")
-        self.assertEqual(self.s3.requests, [self.key])
+        with patch.object(self.s3, "download_directory", side_effect=FileNotFoundError):
+            self.assert_failed(core.Phase.DOWNLOAD, "Could not download the RFC configuration tree")
 
     def test_missing_required_local_file_prevents_shortcut(self):
         verify = core._verify_files

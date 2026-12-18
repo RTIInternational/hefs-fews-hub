@@ -1,8 +1,10 @@
+import io
 import os
 import subprocess
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,14 +12,27 @@ from unittest.mock import patch
 from hefs_fews_hub import dashboard_funcs as core
 
 
+def plugin_archive(entries=None) -> bytes:
+    entries = entries or {"ohdPlugins/hefsplugins.jar": b"new plugins"}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
 class FakeS3:
     def __init__(self, data: dict[str, bytes]):
         self.data = data
         self.prefixes: list[str] = []
+        self.directory_requests: list[str] = []
         self.requests: list[str] = []
         self.missing_size = False
         self.list_error: Exception | None = None
         self.download_error: Exception | None = None
+        self.active_downloads = 0
+        self.max_active_downloads = 0
+        self._download_lock = threading.Lock()
 
     def list_objects(self, prefix: str) -> list[core.S3Object]:
         self.prefixes.append(prefix)
@@ -30,10 +45,36 @@ class FakeS3:
 
     def download(self, key: str, target: Path) -> None:
         self.requests.append(key)
-        if self.download_error:
-            target.write_bytes(b"partial")
-            raise self.download_error
-        target.write_bytes(self.data[key])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with self._download_lock:
+            self.active_downloads += 1
+            self.max_active_downloads = max(self.max_active_downloads, self.active_downloads)
+        try:
+            if self.download_error:
+                target.write_bytes(b"partial")
+                raise self.download_error
+            target.write_bytes(self.data[key])
+        finally:
+            with self._download_lock:
+                self.active_downloads -= 1
+
+    def download_directory(self, prefix: str, target: Path, on_file=None) -> None:
+        self.directory_requests.append(prefix)
+        for key in self.data:
+            if not key.startswith(prefix) or key.endswith("/"):
+                continue
+            relative = Path(key[len(prefix):])
+            if (
+                relative == Path(core.PATCH_JAR_NAME)
+                or relative == core.PLUGINS_DIR
+                or core.PLUGINS_DIR in relative.parents
+                or relative == core.OHD_MODEL_LINK
+                or core.OHD_MODEL_LINK in relative.parents
+            ):
+                continue
+            self.download(key, target / relative)
+            if on_file is not None:
+                on_file(core.display_filename(relative) or "a configuration file")
 
 
 class ProvisioningFixture(unittest.TestCase):
@@ -51,10 +92,19 @@ class ProvisioningFixture(unittest.TestCase):
         for name in ("fews-splash.jpg", "Delft_FEWS.jar"):
             (self.runtime / name).touch()
         self.key = "HEFS_FEWS/ABRFC/Config/region.xml"
+        self.region_properties_key = "HEFS_FEWS/ABRFC/region.properties"
+        self.old_ohd_key = "HEFS_FEWS/ABRFC/Models/ohd/old-plugin.jar"
+        self.old_plugins_key = "HEFS_FEWS/ABRFC/ohdPlugins/old-plugin.jar"
+        self.old_patch_key = f"HEFS_FEWS/ABRFC/{core.PATCH_JAR_NAME}"
         self.s3 = FakeS3({
             self.key: b"<region/>",
-            "HEFS_FEWS/ABRFC/region.properties": b"local=true",
+            self.region_properties_key: b"local=true",
+            self.old_ohd_key: b"old linked plugins",
+            self.old_plugins_key: b"old root plugins",
+            self.old_patch_key: b"old patch",
             "HEFS_FEWS/MARFC/Config/other.xml": b"<other/>",
+            core.PLUGIN_ARCHIVE_KEY: plugin_archive(),
+            core.PATCH_JAR_KEY: b"new FEWS patch",
         })
         self.events: list[core.Progress] = []
         disk_usage = patch.object(core.shutil, "disk_usage", return_value=SimpleNamespace(free=10**10))
@@ -95,12 +145,33 @@ class ProvisioningTests(ProvisioningFixture):
         )
         self.assertEqual([phase for phase, _ in groupby(event.phase for event in self.events)], list(core.Phase))
         downloads = [event for event in self.events if event.file_number]
-        self.assertEqual([(event.file_number, event.total) for event in downloads], [(1, 2), (2, 2)])
-        self.assertEqual(downloads[0].filename, "Config/region.xml")
+        self.assertEqual([(event.file_number, event.total) for event in downloads], [
+            (number, 4) for number in range(1, 5)
+        ])
+        self.assertEqual({event.filename for event in downloads}, {
+            "Config/region.xml", "region.properties", "OHD plugins archive", "FEWS patch JAR",
+        })
         self.assertEqual(
             (result.rfc, result.destination, result.file_count, result.shortcut, result.warnings),
-            ("ABRFC", self.base / "ABRFC", 2, self.desktop / "ABRFC.desktop", ()),
+            ("ABRFC", self.base / "ABRFC", 4, self.desktop / "ABRFC.desktop", ()),
         )
+        region = self.base / "ABRFC"
+        self.assertEqual((region / "Config/region.xml").read_bytes(), b"<region/>")
+        self.assertEqual((region / core.PATCH_JAR_NAME).read_bytes(), b"new FEWS patch")
+        self.assertEqual((region / "ohdPlugins/hefsplugins.jar").read_bytes(), b"new plugins")
+        link = region / "Models/ohd"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), "../ohdPlugins")
+        self.assertNotIn(self.old_ohd_key, self.s3.requests)
+        self.assertNotIn(self.old_plugins_key, self.s3.requests)
+        self.assertNotIn(self.old_patch_key, self.s3.requests)
+        self.assertEqual(set(self.s3.requests), {
+            self.key, self.region_properties_key, core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        })
+        self.assertEqual(self.s3.prefixes, [
+            "HEFS_FEWS/ABRFC/", core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        ])
+        self.assertEqual(self.s3.directory_requests, ["HEFS_FEWS/ABRFC/"])
         self.assertEqual(list(self.base.iterdir()), [result.destination])
         self.assertEqual(list(self.desktop.iterdir()), [result.shortcut])
 
@@ -124,8 +195,9 @@ class ProvisioningTests(ProvisioningFixture):
         handler = next(h for h in core.logger.handlers if getattr(h, "baseFilename", None) == str(log))
         self.addCleanup(handler.close)
         self.addCleanup(core.logger.removeHandler, handler)
-        with self.assertRaisesRegex(core.SetupError, r"file 1 of 2") as failure:
-            self.install()
+        with patch.object(self.s3, "download_directory", side_effect=original):
+            with self.assertRaisesRegex(core.SetupError, "Could not download the RFC configuration tree") as failure:
+                self.install()
         self.assertIs(failure.exception.__cause__.__cause__, original)
         text = log.read_text()
         self.assertRegex(text, r"\d{4}-\d{2}-\d{2}")
@@ -144,10 +216,72 @@ class ProvisioningTests(ProvisioningFixture):
 
     def test_verification_failure(self):
         def wrong_size(_key, target):
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"")
 
         with patch.object(self.s3, "download", side_effect=wrong_size):
             self.assert_failed(core.Phase.VERIFY, "Config/region.xml")
+
+    def test_missing_shared_object_fails_before_downloads(self):
+        del self.s3.data[core.PLUGIN_ARCHIVE_KEY]
+        self.assert_failed(core.Phase.LISTING, "Required S3 object is missing")
+        self.assertEqual(self.s3.requests, [])
+
+    def test_invalid_plugin_archive_is_rejected_and_staging_is_removed(self):
+        self.s3.data[core.PLUGIN_ARCHIVE_KEY] = b"not a zip file"
+        self.assert_failed(core.Phase.VERIFY, "Could not extract the OHD plugins archive")
+
+    def test_plugin_archive_rejects_traversal_paths(self):
+        self.s3.data[core.PLUGIN_ARCHIVE_KEY] = plugin_archive({
+            "ohdPlugins/../../escape.txt": b"not allowed",
+        })
+        self.assert_failed(core.Phase.VERIFY, "archive contains an invalid path")
+        self.assertFalse((self.home / "escape.txt").exists())
+
+    def test_extraction_space_is_checked_after_download(self):
+        disk_space = [SimpleNamespace(free=10**10), SimpleNamespace(free=1)]
+        with patch.object(core.shutil, "disk_usage", side_effect=disk_space):
+            self.assert_failed(core.Phase.VERIFY, "Insufficient free storage to extract")
+
+    def test_ohd_link_replaces_staged_legacy_directory(self):
+        region = self.home / "staged-region"
+        plugins = region / core.PLUGINS_DIR
+        plugins.mkdir(parents=True)
+        (plugins / "new-plugin.jar").write_bytes(b"new")
+        legacy = region / core.OHD_MODEL_LINK
+        legacy.mkdir(parents=True)
+        (legacy / "old-plugin.jar").write_bytes(b"old")
+
+        core._install_ohd_link(region)
+
+        self.assertTrue(legacy.is_symlink())
+        self.assertEqual(os.readlink(legacy), "../ohdPlugins")
+        self.assertEqual(legacy.resolve(), plugins.resolve())
+        self.assertFalse((plugins / "old-plugin.jar").exists())
+
+    def test_downloads_are_bounded_and_parallel(self):
+        barrier = threading.Barrier(2)
+        active = 0
+        maximum = 0
+        lock = threading.Lock()
+        original_download = self.s3.download
+
+        def wait_for_peer(key, target):
+            nonlocal active, maximum
+            with lock:
+                active += 1
+                maximum = max(maximum, active)
+            try:
+                barrier.wait(timeout=3)
+                original_download(key, target)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(self.s3, "download", side_effect=wait_for_peer):
+            self.install()
+        self.assertGreaterEqual(maximum, 2)
+        self.assertLessEqual(maximum, core.DOWNLOAD_WORKERS)
 
     def test_shortcut_creation_failure(self):
         with patch.object(core.os, "link", side_effect=PermissionError):
@@ -204,7 +338,9 @@ class ProvisioningTests(ProvisioningFixture):
             finally:
                 release.set()
             self.assertEqual(first.result(3).rfc, "ABRFC")
-        self.assertEqual(self.s3.prefixes, ["HEFS_FEWS/ABRFC/"])
+        self.assertEqual(self.s3.prefixes, [
+            "HEFS_FEWS/ABRFC/", core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        ])
 
 
 class DestinationTests(ProvisioningFixture):
@@ -245,14 +381,24 @@ class DestinationTests(ProvisioningFixture):
             self.assert_failed(core.Phase.DESTINATION, "Insufficient free storage")
         storage = next(event.storage for event in self.events if event.storage)
         self.assertEqual(storage.available, 1)
-        self.assertEqual(storage.required, core.MIN_STORAGE_MARGIN + 19)
+        known_bytes = sum(len(self.s3.data[key]) for key in (
+            self.key, self.region_properties_key, core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        ))
+        self.assertEqual(storage.required, known_bytes + max(
+            core.MIN_STORAGE_MARGIN, (known_bytes + 19) // 20,
+        ))
         self.assertEqual(self.s3.requests, [])
 
     def test_space_equal_to_estimate_is_sufficient(self):
-        required = core.MIN_STORAGE_MARGIN + 19
+        known_bytes = sum(len(self.s3.data[key]) for key in (
+            self.key, self.region_properties_key, core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        ))
+        required = known_bytes + max(core.MIN_STORAGE_MARGIN, (known_bytes + 19) // 20)
         with patch.object(core.shutil, "disk_usage", return_value=SimpleNamespace(free=required)):
-            self.assertEqual(self.install().file_count, 2)
-        self.assertEqual(self.s3.requests, [self.key, "HEFS_FEWS/ABRFC/region.properties"])
+            self.assertEqual(self.install().file_count, 4)
+        self.assertEqual(set(self.s3.requests), {
+            self.key, self.region_properties_key, core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
+        })
 
     def test_unknown_metadata_reports_estimate_and_warning(self):
         self.s3.missing_size = True
@@ -280,3 +426,28 @@ class AwsCliSourceTests(unittest.TestCase):
         source.download(key, Path("/local/file.part"))
         self.assertEqual(run.call_args.args[0][3], f"s3://{core.BUCKET_NAME}/{key}")
         self.assertTrue(run.call_args.kwargs["check"])
+
+    @patch.object(subprocess, "Popen")
+    def test_recursive_download_uses_one_cli_process_and_reports_files(self, popen):
+        key = "HEFS_FEWS/ABRFC/Config/region.xml"
+        process = SimpleNamespace(
+            stdout=io.StringIO(f"download: s3://{core.BUCKET_NAME}/{key} to /local/ABRFC/Config/region.xml\n"),
+            wait=lambda: 0,
+        )
+        popen.return_value = process
+        completed: list[str] = []
+
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "ABRFC"
+            core.AwsCliSource().download_directory("HEFS_FEWS/ABRFC/", target, completed.append)
+
+        command = popen.call_args.args[0]
+        self.assertEqual(command[:5], [
+            "aws", "s3", "cp", f"s3://{core.BUCKET_NAME}/HEFS_FEWS/ABRFC/", str(target),
+        ])
+        self.assertIn("--recursive", command)
+        self.assertIn("--exclude", command)
+        self.assertIn(core.PATCH_JAR_NAME, command)
+        self.assertIn("ohdPlugins/*", command)
+        self.assertIn("Models/ohd/*", command)
+        self.assertEqual(completed, ["Config/region.xml"])
