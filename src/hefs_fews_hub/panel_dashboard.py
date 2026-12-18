@@ -230,7 +230,7 @@ def create_dashboard():
     if settings_warning:
         layout.insert(0, pn.pane.Alert(settings_warning, alert_type="warning"))
     return pn.template.FastListTemplate(
-        site="HEFS-FEWS", title="Exploration System Dashboard",
+        site="HEFS-FEWS", title="Exploration System Dashboard v0.1",
         logo=str(ASSETS / "images/CIROHLogo_200x200.png"),
         header_background=ACCENT_BASE_COLOR, accent_base_color=ACCENT_BASE_COLOR, main=[layout],
     )
