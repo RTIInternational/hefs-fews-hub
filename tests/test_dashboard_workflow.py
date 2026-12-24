@@ -10,24 +10,31 @@ from unittest.mock import patch
 
 from hefs_fews_hub import dashboard_funcs as core
 from hefs_fews_hub.panel_dashboard import Dashboard
+from tests.test_packages import PackageFixture
 from tests.test_provisioning import ProvisioningFixture
 
 
 class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCase):
-    def dashboard(self) -> Dashboard:
-        dashboard = Dashboard(str(self.base), install=partial(
+    def dashboard(self, channel: str = core.LEGACY_CHANNEL) -> Dashboard:
+        dashboard = Dashboard(str(self.base), source=self.s3, install=partial(
             core.install_fews_standalone, fews_root=self.runtime, desktop=self.desktop, source=self.s3
         ))
         dashboard.rfc.value = "ABRFC"
+        dashboard.channel.value = channel
         return dashboard
 
-    def assert_summary(self, dashboard, rfc, count):
+    def assert_summary(self, dashboard, rfc, count, source=None):
+        source = source or f"legacy HEFS_FEWS/{rfc}/ (deprecated; removal planned {core.LEGACY_REMOVAL})"
         self.assertEqual(dashboard.status.alert_type, "success")
         self.assertEqual(dashboard.status.object, "Configuration setup completed successfully.")
-        self.assertEqual(dashboard.detail.value.splitlines(), [
-            f"Configuration: {rfc}", f"Local destination: {self.base / rfc}",
+        self.assertEqual(dashboard.detail.value.splitlines()[:5], [
+            f"Configuration: {rfc}", f"Source: {source}", f"Local destination: {self.base / rfc}",
             f"Files verified: {count}", f"Shortcut: {self.desktop / (rfc + '.desktop')}",
         ])
+        self.assertEqual(
+            [line.split(":")[0] for line in dashboard.detail.value.splitlines()[5:7]],
+            ["OHD plugins archive", "FEWS patch JAR"],
+        )
         self.assertFalse(dashboard.launch.disabled)
         self.assertEqual(dashboard.bar.value, 100)
         self.assertEqual(dashboard.stages.object.count("**Done**"), len(core.Phase))
@@ -77,7 +84,7 @@ class DashboardWorkflowTests(ProvisioningFixture, unittest.IsolatedAsyncioTestCa
               self.key, self.region_properties_key, "HEFS_FEWS/MARFC/Config/other.xml",
             core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
         })
-        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ["ABRFC", "MARFC"])
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), [core.SHARED_CACHE_DIR, "ABRFC", "MARFC"])
         self.assertEqual(sorted(p.name for p in self.desktop.iterdir()), ["ABRFC.desktop", "MARFC.desktop"])
 
     async def test_visible_file_progress_and_no_launch_or_second_start_while_active(self):
@@ -246,3 +253,101 @@ class WorkflowFailureTests(ProvisioningFixture):
                 self.assert_failed(core.Phase.LISTING, "invalid relative|outside the selected")
         self.assertEqual(self.s3.requests, [])
         self.assertFalse(Path(self.base, "outside.xml").exists())
+
+
+class DashboardPackageTests(PackageFixture, unittest.IsolatedAsyncioTestCase):
+    async def dashboard(self, rfc: str = "ABRFC", channel: str = "staging") -> Dashboard:
+        dashboard = Dashboard(str(self.base), source=self.s3, install=partial(
+            core.install_fews_standalone, fews_root=self.runtime, desktop=self.desktop, source=self.s3
+        ))
+        dashboard.rfc.value = rfc
+        dashboard.channel.value = channel
+        await dashboard.settle()
+        return dashboard
+
+    async def test_discovers_newest_candidate_previews_manifest_then_provisions(self):
+        self.add_package(candidate="legacy-abrfc-20250101T000000Z")
+        dashboard = Dashboard(str(self.base), source=self.s3, install=partial(
+            core.install_fews_standalone, fews_root=self.runtime, desktop=self.desktop, source=self.s3
+        ))
+        dashboard.rfc.value = "ABRFC"
+        await dashboard.settle()
+        self.assertEqual(dashboard.channel.value, "releases")
+        self.assertTrue(dashboard.download.disabled)
+        dashboard.channel.value = "staging"
+        self.assertTrue(dashboard.download.disabled)
+        await dashboard.settle()
+        self.assertEqual(dashboard.package.options, [self.candidate, "legacy-abrfc-20250101T000000Z"])
+        self.assertEqual(dashboard.package.value, self.candidate)
+        self.assertIn(self.candidate, dashboard.package_info.value)
+        self.assertIn("config.zip size:", dashboard.package_info.value)
+        self.assertFalse(dashboard.download.disabled)
+
+        await dashboard.provision()
+        self.assertEqual(dashboard.status.alert_type, "success")
+        lines = dashboard.detail.value.splitlines()
+        self.assertEqual(lines[0], "Configuration: ABRFC")
+        self.assertIn(self.candidate, lines[1])
+        self.assertEqual(lines[1], f"Source: staging/{self.candidate}")
+        self.assertFalse(dashboard.launch.disabled)
+        for name in core.REQUIRED_ENTRIES:
+            self.assertTrue((self.base / "ABRFC" / name).exists(), name)
+
+    async def test_empty_releases_keep_download_disabled(self):
+        dashboard = await self.dashboard(channel="releases")
+        self.assertEqual(dashboard.package.options, [])
+        self.assertIn("No releases packages are available for ABRFC", dashboard.package_info.value)
+        self.assertTrue(dashboard.download.disabled)
+        await dashboard.provision()
+        self.assertEqual(self.s3.requests, [])
+
+    async def test_invalid_manifest_keeps_download_disabled(self):
+        self.s3.data[self.prefix + "manifest.json"] = b"{not json"
+        with self.assertLogs(core.logger, "ERROR"):
+            dashboard = await self.dashboard()
+        self.assertIn("manifest", dashboard.package_info.value.lower())
+        self.assertTrue(dashboard.download.disabled)
+
+    async def test_existing_configuration_requires_confirmation_then_backs_up(self):
+        existing = self.base / "ABRFC"
+        existing.mkdir(parents=True)
+        (existing / "user-notes.txt").write_text("keep")
+        dashboard = await self.dashboard()
+        self.assertFalse(dashboard.replace.visible)
+
+        with self.assertLogs(core.logger, "ERROR"):
+            await dashboard.provision()
+        self.assertEqual(dashboard.status.alert_type, "warning")
+        self.assertIn("Confirmation required", dashboard.status.object)
+        self.assertTrue(dashboard.replace.visible)
+        self.assertTrue(dashboard.launch.disabled)
+        self.assertEqual(self.s3.requests, [])
+        self.assertFalse(dashboard.download.disabled)
+
+        dashboard.replace.value = True
+        await dashboard.provision()
+        self.assertEqual(dashboard.status.alert_type, "success")
+        self.assertFalse(dashboard.replace.visible)
+        backups = list(self.base.glob("ABRFC.backup-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / "user-notes.txt").read_text(), "keep")
+        self.assertTrue(any("Previous configuration moved to" in line for line in dashboard.detail.value.splitlines()))
+
+    async def test_switching_rfc_reuses_shared_cache_and_clears_previous_package(self):
+        self.add_package(rfc="MARFC", candidate="legacy-marfc-20261224T141415Z")
+        dashboard = await self.dashboard()
+        await dashboard.provision()
+        self.assertEqual(dashboard.status.alert_type, "success")
+        dashboard.rfc.value = "MARFC"
+        self.assertEqual(dashboard.detail.value, "")
+        self.assertTrue(dashboard.launch.disabled)
+        await dashboard.settle()
+        self.assertEqual(dashboard.package.value, "legacy-marfc-20261224T141415Z")
+        await dashboard.provision()
+        self.assertEqual(dashboard.status.alert_type, "success")
+        self.assertIn("legacy-marfc-20261224T141415Z", dashboard.detail.value)
+        self.assertEqual(
+            [key for key in self.s3.requests if key.startswith("shared/")],
+            [core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY],
+        )
+        self.assertIn("reused from", dashboard.detail.value)

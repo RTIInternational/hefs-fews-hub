@@ -27,6 +27,8 @@ class FakeS3:
         self.prefixes: list[str] = []
         self.directory_requests: list[str] = []
         self.requests: list[str] = []
+        self.reads: list[str] = []
+        self.read_error: Exception | None = None
         self.missing_size = False
         self.list_error: Exception | None = None
         self.download_error: Exception | None = None
@@ -42,6 +44,12 @@ class FakeS3:
             core.S3Object(key, None if self.missing_size else len(content))
             for key, content in self.data.items() if key.startswith(prefix)
         ]
+
+    def read(self, key: str) -> bytes:
+        self.reads.append(key)
+        if self.read_error:
+            raise self.read_error
+        return self.data[key]
 
     def download(self, key: str, target: Path) -> None:
         self.requests.append(key)
@@ -172,8 +180,11 @@ class ProvisioningTests(ProvisioningFixture):
             "HEFS_FEWS/ABRFC/", core.PLUGIN_ARCHIVE_KEY, core.PATCH_JAR_KEY,
         ])
         self.assertEqual(self.s3.directory_requests, ["HEFS_FEWS/ABRFC/"])
-        self.assertEqual(list(self.base.iterdir()), [result.destination])
+        self.assertEqual(sorted(self.base.iterdir()), [self.base / core.SHARED_CACHE_DIR, result.destination])
         self.assertEqual(list(self.desktop.iterdir()), [result.shortcut])
+        self.assertTrue((region / core.PATCH_JAR_NAME).is_symlink())
+        self.assertTrue((region / core.PLUGINS_DIR).is_symlink())
+        self.assertEqual(result.source_label, "legacy HEFS_FEWS/ABRFC/ (deprecated; removal planned February 2027)")
 
     def test_listing_failure(self):
         self.s3.list_error = RuntimeError("internal failure")
