@@ -4,7 +4,7 @@ These manual utilities record validation, publish a version, and activate it as 
 
 ## Local release dashboard
 
-A browser dashboard for the same workflow, for use on your own computer. All release management code lives under `tools/`, outside the Python package, so neither the dashboard nor the command-line tools are included in the TEEHR Hub container. Keep it that way: do not move it into `src/` or copy `tools/` in the Dockerfile. From the repository root, with Python 3.11 or newer:
+A browser dashboard for the same workflow, for use on your own computer. All release management code lives under `tools/`, outside the Python package, so neither the dashboard nor the command-line tools are included in the TEEHR Hub container. Keep it that way: do not move it into `src/` or copy `tools/` in the Dockerfile. From a fresh repository checkout, with Python 3.11 or newer and its `venv` support installed:
 
 ```bash
 python3 -m venv .venv-release
@@ -16,6 +16,8 @@ python3 -m venv .venv-release
 # Live: uses your AWS CLI credentials and writes to the production bucket.
 .venv-release/bin/python -m tools.release_dashboard
 ```
+
+Each user creates their own virtual environment; do not copy it between machines or commit it. An existing environment from an older checkout may point to a Python executable on a different machine: create a new environment rather than reusing it.
 
 It opens `http://127.0.0.1:5008` and accepts connections from this computer only. Use `--port` to change the port and `--no-browser` to skip opening a browser.
 
