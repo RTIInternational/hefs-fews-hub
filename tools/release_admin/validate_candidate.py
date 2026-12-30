@@ -8,13 +8,24 @@ from . import schema
 from .storage import AdminError, AwsStore
 
 
-def record_validation(store, rfc, candidate, *, result=None, category=None, notes="", approve=False, dry_run=False):
+def record_validation(
+    store, rfc, candidate, *, result=None, category=None, results=None, notes="", approve=False, dry_run=False,
+):
+    """Append one change; `results` records several categories in a single write."""
     if candidate is None:
         raise AdminError("Candidate ID is required.")
     rfc = schema.selection(rfc, candidate)
-    if not isinstance(notes, str) or (approve and (result is not None or category is not None)):
+    if not isinstance(notes, str) or (
+        approve and (result is not None or category is not None or results is not None)
+    ):
         raise AdminError("Approval cannot be combined with a test result.")
-    if not approve and (result not in schema.RESULTS or (category is None and result != "pending")):
+    if results is not None:
+        if (
+            result is not None or category is not None or not results
+            or any(name not in schema.CATEGORIES or value not in schema.RESULTS for name, value in results.items())
+        ):
+            raise AdminError("Provide valid test categories and results.")
+    elif not approve and (result not in schema.RESULTS or (category is None and result != "pending")):
         raise AdminError("Provide a test category and result, or an overall pending note.")
     if category is not None and category not in schema.CATEGORIES:
         raise AdminError("Unknown test category.")
@@ -42,15 +53,17 @@ def record_validation(store, rfc, candidate, *, result=None, category=None, note
         event["type"] = "approval"
         record["approved"] = True
         record["approval"] = {"actor": actor, "timestamp": event["timestamp"], "notes": notes}
+        record["history"].append(event)
     else:
-        event["type"] = "test" if category else "note"
-        event["result"] = result
-        if category:
-            event["category"] = category
-            record["tests"][category] = result
+        changes = results if results is not None else {category: result}
+        for name, value in changes.items():
+            entry = {**event, "type": "test" if name else "note", "result": value}
+            if name:
+                entry["category"] = name
+                record["tests"][name] = value
+            record["history"].append(entry)
         record["approved"] = False
         record["approval"] = None
-    record["history"].append(event)
     schema.validate_record(record, rfc, candidate, sha256)
     if not dry_run:
         store.put(prefix + "validation.json", schema.encode(record), etag=etag)

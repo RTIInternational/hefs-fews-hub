@@ -54,7 +54,7 @@ All S3 access is read-only. The dashboard reads from bucket `ciroh-rti-hefs-data
 
 `<rfc>` is the lowercase RFC identifier. Packages are discovered by listing S3: only folders containing both `config.zip` and `manifest.json` are offered, newest id first. `latest.json` is not used.
 
-For the separate validation, release publication, and activation utilities, see [release administration](docs/release-administration.md).
+For the separate validation, release publication, activation and rollback utilities, and the local release dashboard, see [release administration](docs/release-administration.md).
 
 For a package, the dashboard:
 

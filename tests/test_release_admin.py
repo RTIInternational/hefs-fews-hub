@@ -9,11 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from hefs_fews_hub import dashboard_funcs
-from hefs_fews_hub.release_admin import schema
-from hefs_fews_hub.release_admin.activate_release import activate
-from hefs_fews_hub.release_admin.promote_candidate import promote
-from hefs_fews_hub.release_admin.storage import AdminError, AwsStore, Conflict
-from hefs_fews_hub.release_admin.validate_candidate import record_validation
+from tools.release_admin import schema
+from tools.release_admin.activate_release import activate
+from tools.release_admin.promote_candidate import promote
+from tools.release_admin.storage import AdminError, AwsStore, Conflict
+from tools.release_admin.validate_candidate import record_validation
 
 
 RFC = "abrfc"
@@ -349,7 +349,7 @@ class PublicationTests(unittest.TestCase):
 
 
 class AwsCliTests(unittest.TestCase):
-    @patch("hefs_fews_hub.release_admin.storage.subprocess.run")
+    @patch("tools.release_admin.storage.subprocess.run")
     def test_conditional_put_and_conflict(self, run):
         run.return_value = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
         store = AwsStore("test-bucket")
@@ -361,7 +361,7 @@ class AwsCliTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             store.put("key", b"test")
 
-    @patch("hefs_fews_hub.release_admin.storage.subprocess.run")
+    @patch("tools.release_admin.storage.subprocess.run")
     def test_multipart_completion_is_conditional(self, run):
         def response(args, **kwargs):
             operation = args[2]
@@ -376,8 +376,8 @@ class AwsCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "package"
             path.write_bytes(b"0123456789")
-            with patch("hefs_fews_hub.release_admin.storage._SINGLE_PUT_LIMIT", 5), \
-                    patch("hefs_fews_hub.release_admin.storage._MULTIPART_PART_SIZE", 3):
+            with patch("tools.release_admin.storage._SINGLE_PUT_LIMIT", 5), \
+                    patch("tools.release_admin.storage._MULTIPART_PART_SIZE", 3):
                 AwsStore("test-bucket").upload("key", path)
         calls = [call.args[0] for call in run.call_args_list]
         self.assertEqual([call[2] for call in calls], [

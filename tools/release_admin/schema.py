@@ -46,6 +46,11 @@ def version(value):
     return value
 
 
+def version_key(value):
+    """Order valid versions by date, then same-day sequence number."""
+    return value[:10], int(value[11:] or 0)
+
+
 def timestamp(value):
     if not isinstance(value, str):
         raise AdminError("Invalid metadata timestamp.")
@@ -126,6 +131,10 @@ def validate_record(record, rfc, candidate, sha256):
             if any(tests.get(category) != "passed" for category in CATEGORIES):
                 raise AdminError("Approval precedes successful acceptance tests.")
             approval = {"actor": event["actor"], "timestamp": event["timestamp"], "notes": event["notes"]}
+        elif event["type"] == "rollback":
+            version(event.get("version"))
+            tests = {}
+            approval = None
         else:
             raise AdminError("Unknown validation event.")
     if record.get("tests") != tests or record.get("approved") is not (approval is not None) or record.get("approval") != approval:

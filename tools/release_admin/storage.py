@@ -73,6 +73,9 @@ class AwsStore:
             etag = self.download(key, path, missing_ok=missing_ok)
             return None if etag is None else (path.read_bytes(), etag)
 
+    def delete(self, key):
+        self._run("s3api", "delete-object", "--bucket", self.bucket, "--key", key)
+
     def put(self, key, data, *, etag=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "object"
